@@ -67,7 +67,7 @@ with st.sidebar:
         conn.close()
         
         if not df.empty:
-            st.bar_chart(df.set_index('estado'), color="#4F46E5")
+            st.bar_chart(df.set_index('estado'), color="#FFCC00")
     except Exception as e:
         st.warning("No se pudo cargar el gráfico.")
     
@@ -81,10 +81,19 @@ with st.sidebar:
     temperatura = st.slider("Temperatura (Creatividad)", 0.0, 1.0, 0.2, 0.1, help="0.0 es preciso, 1.0 es creativo.")
     
     st.markdown("---")
+    st.markdown("**Acciones Rápidas:**")
+    
+    # NUEVO: Botón para limpiar el chat
+    if st.button("🧹 Nueva Consulta (Limpiar Chat)", use_container_width=True):
+        st.session_state.mensajes = []
+        st.session_state.mapa_coords = None
+        st.rerun()
+    
+    st.markdown("---")
     st.markdown(f"**ID de Sesión:**")
     st.code(st.session_state.session_id, language="text")
     
-    # Botón de Langfuse (Observabilidad)
+    # Botón de Langfuse
     st.link_button("📊 Ver Trazas en Langfuse", "https://cloud.langfuse.com", use_container_width=True)
     
     # Botón de Exportación
