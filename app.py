@@ -83,7 +83,6 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("**Acciones Rápidas:**")
     
-    # Botón para limpiar el chat
     if st.button("🧹 Nueva Consulta (Limpiar Chat)", use_container_width=True):
         st.session_state.mensajes = []
         st.session_state.mapa_coords = None
@@ -93,10 +92,8 @@ with st.sidebar:
     st.markdown(f"**ID de Sesión:**")
     st.code(st.session_state.session_id, language="text")
     
-    # Botón de Langfuse
     st.link_button("📊 Ver Trazas en Langfuse", "https://cloud.langfuse.com", use_container_width=True)
     
-    # Botón de Exportación
     if len(st.session_state.mensajes) > 0:
         texto_exportar = "=== REPORTE DE CONVERSACIÓN - CCL LOGISTICS IA ===\n\n"
         for m in st.session_state.mensajes:
@@ -127,6 +124,30 @@ with col3:
     st.metric(label="Base de Datos", value="Supabase")
 with col4:
     st.metric(label="Observabilidad", value="Langfuse")
+
+# --- NUEVO: BOTÓN DE AYUDA CON GUÍAS DE EJEMPLO ---
+with st.expander("❓ ¿Necesitas ayuda? (Guías de ejemplo y Cómo usar)", expanded=False):
+    st.markdown("""
+    **Bienvenido al Asistente Virtual de CCL.** Aquí tienes algunas cosas que puedes hacer:
+    
+    *   **Consultar una guía:** Pregúntale por el estado de una guía específica.
+    *   **Conocer la ubicación:** El agente te mostrará un mapa con la ubicación de la guía.
+    *   **Políticas de la empresa:** Si subes un documento en la sección "Cargar Documento", puedes preguntarle sobre sus políticas.
+    
+    **Guías de prueba disponibles en el sistema:**
+    *   `CCL-1020` (En tránsito - Bogotá)
+    *   `CCL-3040` (Entregado - Medellín)
+    *   `CCL-5050` (Retrasado - Barranquilla)
+    *   `CCL-7070` (Entregado - Cali)
+    *   `CCL-8080` (En tránsito - Pereira)
+    *   `CCL-9090` (En bodega - Bogotá)
+    *   `CCL-2020` (Retrasado - Bucaramanga)
+    *   `CCL-3030` (Entregado - Bello)
+    *   `CCL-4040` (En tránsito - Cúcuta)
+    *   `CCL-6060` (En tránsito - Santa Marta)
+    
+    *Tip: Puedes probar preguntando "¿Cuál es el estado de la guía CCL-2020?"*
+    """)
 
 st.divider()
 
@@ -217,7 +238,6 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
                     name=t.name, description=t.description, parameters=schema_limpio
                 ))
 
-            # CORREGIDO: Indentación perfecta para el prompt
             system_prompt = f"""Eres un asistente virtual avanzado de CCL (Logística y Transporte).
 Tienes acceso a una base de datos de guías y a un sistema de memoria a largo plazo inspirado en Hermes Agent.
 
@@ -259,12 +279,10 @@ INSTRUCCIONES:
                     resultado_mcp = await mcp_client.call_tool(fc.name, fc.args)
                     resultado_str = str(resultado_mcp.content[0].text)
                     
-                    # Extraer solo los números válidos (ignorando el punto final)
                     match_lat = re.search(r"Lat: ([\-0-9.]+?)(?:\s|$|\])", resultado_str)
                     match_lng = re.search(r"Lng: ([\-0-9.]+?)(?:\s|$|\])", resultado_str)
                     
                     if match_lat and match_lng:
-                        # Quitar cualquier punto extra al final antes de convertir
                         lat = float(match_lat.group(1).rstrip('.'))
                         lng = float(match_lng.group(1).rstrip('.'))
                         st.session_state.mapa_coords = {"lat": [lat], "lon": [lng]}
@@ -301,14 +319,12 @@ if prompt := st.chat_input("Pregunta por una guía (ej. CCL-1020) o consulta pol
         with st.chat_message("assistant"):
             with st.spinner("Consultando sistema CCL..."):
                 try:
-                    # Limpiamos el mapa de consultas anteriores
                     st.session_state.mapa_coords = None 
                     
                     respuesta_final = consultar_agente_con_memoria(st.session_state.mensajes, temperatura)
                     st.markdown(respuesta_final)
                     st.session_state.mensajes.append({"role": "assistant", "content": respuesta_final})
                     
-                    # Si el agente encontró coordenadas, pintamos el mapa
                     if st.session_state.get("mapa_coords"):
                         st.markdown("### 📍 Ubicación de la guía")
                         st.map(st.session_state.mapa_coords, zoom=6, use_container_width=True)
