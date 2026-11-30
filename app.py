@@ -83,7 +83,7 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("**Acciones Rápidas:**")
     
-    # NUEVO: Botón para limpiar el chat
+    # Botón para limpiar el chat
     if st.button("🧹 Nueva Consulta (Limpiar Chat)", use_container_width=True):
         st.session_state.mensajes = []
         st.session_state.mapa_coords = None
@@ -217,16 +217,17 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
                     name=t.name, description=t.description, parameters=schema_limpio
                 ))
 
-                        system_prompt = f"""Eres un asistente virtual avanzado de CCL (Logística y Transporte).
-            Tienes acceso a una base de datos de guías y a un sistema de memoria a largo plazo inspirado en Hermes Agent.
-            
-            Contexto RAG de políticas: {contexto_rag if contexto_rag else "N/A"}
-            
-            INSTRUCCIONES:
-            1. Si el usuario pregunta por una guía, usa 'consultar_estado_guia'.
-            2. ANTES de responder algo complejo, usa 'consultar_habilidades' para ver si ya has resuelto algo similar en el pasado.
-            3. Si resuelves un problema nuevo o das una recomendación valiosa (ej. cómo manejar un retraso), usa 'guardar_habilidad' para recordar esta estrategia en el futuro.
-            4. Sé profesional, corporativo y proactivo."""
+            # CORREGIDO: Indentación perfecta para el prompt
+            system_prompt = f"""Eres un asistente virtual avanzado de CCL (Logística y Transporte).
+Tienes acceso a una base de datos de guías y a un sistema de memoria a largo plazo inspirado en Hermes Agent.
+
+Contexto RAG de políticas: {contexto_rag if contexto_rag else "N/A"}
+
+INSTRUCCIONES:
+1. Si el usuario pregunta por una guía, usa 'consultar_estado_guia'.
+2. ANTES de responder algo complejo, usa 'consultar_habilidades' para ver si ya has resuelto algo similar en el pasado.
+3. Si resuelves un problema nuevo o das una recomendación valiosa (ej. cómo manejar un retraso), usa 'guardar_habilidad' para recordar esta estrategia en el futuro.
+4. Sé profesional, corporativo y proactivo."""
 
             # Convertir historial al formato de Gemini
             contents = []
