@@ -26,6 +26,8 @@ from google.genai import types
 from langfuse import observe
 from psycopg2.extras import execute_values
 from pypdf import PdfReader
+import nest_asyncio
+nest_asyncio.apply()
 
 # ============================================================
 # CONFIGURACIÓN
