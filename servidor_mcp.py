@@ -2,10 +2,8 @@ from fastmcp import FastMCP
 import psycopg2
 import os
 import sys
-import json
 from dotenv import load_dotenv
 
-# Cargar variables (en local desde .env, en Render desde el entorno)
 load_dotenv()
 
 mcp = FastMCP("ServidorCCL")
@@ -22,7 +20,6 @@ def consultar_estado_guia(numero_guia: str) -> str:
         conn = psycopg2.connect(db_url)
         cur = conn.cursor()
         
-        # Consulta directa a PostgreSQL
         cur.execute(
             "SELECT numero_guia, destinatario, estado, ubicacion_actual, fecha_estimada, lat, lng FROM guias_envio WHERE numero_guia = %s",
             (numero_guia,)
@@ -33,13 +30,21 @@ def consultar_estado_guia(numero_guia: str) -> str:
         conn.close()
         
         if row:
-            return f"Guía {row[0]}: Destinatario {row[1]} - Estado: {row[2]}. Ubicación: {row[3]}. Entrega: {row[4]}. Lat: {row[5]} Lng: {row[6]}"
+            estado = row[2]
+            # Lógica proactiva para la IA
+            alerta = ""
+            if estado.lower() == "retrasado":
+                alerta = " [ATENCIÓN: ALERTA DE RETRASO. Sugiere al usuario contactar al cliente inmediatamente.]"
+            elif estado.lower() == "entregado":
+                alerta = " [NOTA: La guía ya fue entregada exitosamente.]"
+
+            return f"Guía {row[0]}: Destinatario {row[1]} - Estado: {estado}. Ubicación: {row[3]}. Entrega: {row[4]}. Lat: {row[5]} Lng: {row[6]}.{alerta}"
         else:
             return "No se encontró ninguna guía con ese número en el sistema de CCL."
             
     except Exception as e:
         print(f"Error en DB: {e}", file=sys.stderr)
-        return f"Error técnico al consultar la base de datos."
+        return "Error técnico al consultar la base de datos."
 
 if __name__ == "__main__":
     mcp.run()

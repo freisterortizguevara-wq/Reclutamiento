@@ -7,3 +7,4 @@ fastmcp
 langfuse
 supabase
 nest_asyncio
+pandas

@@ -13,6 +13,7 @@ from fastmcp.client.transports import PythonStdioTransport
 from langfuse import observe
 import uuid
 import nest_asyncio
+import pandas as pd  # <-- NUEVO IMPORT
 
 # Aplicar nest_asyncio para evitar conflictos en la nube (Render)
 nest_asyncio.apply()
@@ -56,6 +57,20 @@ def validar_seguridad(texto):
 # --- SIDEBAR (PANEL DE CONTROL) ---
 with st.sidebar:
     st.title("⚙️ Panel de Control")
+    st.markdown("---")
+    
+    # --- NUEVO: GRÁFICO DE OPERACIONES ---
+    st.markdown("**Resumen de Operaciones:**")
+    try:
+        conn = psycopg2.connect(DB_URL)
+        df = pd.read_sql_query("SELECT estado, COUNT(*) as cantidad FROM guias_envio GROUP BY estado", conn)
+        conn.close()
+        
+        if not df.empty:
+            st.bar_chart(df.set_index('estado'), color="#4F46E5")
+    except Exception as e:
+        st.warning("No se pudo cargar el gráfico.")
+    
     st.markdown("---")
     
     st.markdown("**Estado del Sistema:** 🟢 Operativo")
