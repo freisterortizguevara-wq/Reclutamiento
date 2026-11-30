@@ -13,7 +13,7 @@ from fastmcp.client.transports import PythonStdioTransport
 from langfuse import observe
 import uuid
 import nest_asyncio
-import pandas as pd  # <-- NUEVO IMPORT
+import pandas as pd
 
 # Aplicar nest_asyncio para evitar conflictos en la nube (Render)
 nest_asyncio.apply()
@@ -59,7 +59,7 @@ with st.sidebar:
     st.title("⚙️ Panel de Control")
     st.markdown("---")
     
-    # --- NUEVO: GRÁFICO DE OPERACIONES ---
+    # Gráfico de Operaciones
     st.markdown("**Resumen de Operaciones:**")
     try:
         conn = psycopg2.connect(DB_URL)
@@ -84,6 +84,7 @@ with st.sidebar:
     st.markdown(f"**ID de Sesión:**")
     st.code(st.session_state.session_id, language="text")
     
+    # Botón de Langfuse (Observabilidad)
     st.link_button("📊 Ver Trazas en Langfuse", "https://cloud.langfuse.com", use_container_width=True)
     
     # Botón de Exportación
@@ -242,13 +243,14 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
                     resultado_mcp = await mcp_client.call_tool(fc.name, fc.args)
                     resultado_str = str(resultado_mcp.content[0].text)
                     
-                    # Buscar coordenadas en el texto devuelto por el servidor MCP
-                    match_lat = re.search(r"Lat: ([\-0-9.]+)", resultado_str)
-                    match_lng = re.search(r"Lng: ([\-0-9.]+)", resultado_str)
+                    # Extraer solo los números válidos (ignorando el punto final)
+                    match_lat = re.search(r"Lat: ([\-0-9.]+?)(?:\s|$|\])", resultado_str)
+                    match_lng = re.search(r"Lng: ([\-0-9.]+?)(?:\s|$|\])", resultado_str)
                     
                     if match_lat and match_lng:
-                        lat = float(match_lat.group(1))
-                        lng = float(match_lng.group(1))
+                        # Quitar cualquier punto extra al final antes de convertir
+                        lat = float(match_lat.group(1).rstrip('.'))
+                        lng = float(match_lng.group(1).rstrip('.'))
                         st.session_state.mapa_coords = {"lat": [lat], "lon": [lng]}
                     
                     contents.append(response.candidates[0].content)
