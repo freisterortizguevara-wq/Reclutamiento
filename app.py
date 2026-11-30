@@ -217,10 +217,16 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
                     name=t.name, description=t.description, parameters=schema_limpio
                 ))
 
-            system_prompt = f"""Eres un asistente virtual de CCL (Logística y Transporte). 
-            Usa este contexto para responder FAQs o políticas de la empresa: {contexto_rag if contexto_rag else "N/A"}
-            Si el usuario pregunta por el estado o ubicación de una guía, DEBES usar la herramienta 'consultar_estado_guia'.
-            Sé amable, profesional y usa un tono corporativo de logística."""
+                        system_prompt = f"""Eres un asistente virtual avanzado de CCL (Logística y Transporte).
+            Tienes acceso a una base de datos de guías y a un sistema de memoria a largo plazo inspirado en Hermes Agent.
+            
+            Contexto RAG de políticas: {contexto_rag if contexto_rag else "N/A"}
+            
+            INSTRUCCIONES:
+            1. Si el usuario pregunta por una guía, usa 'consultar_estado_guia'.
+            2. ANTES de responder algo complejo, usa 'consultar_habilidades' para ver si ya has resuelto algo similar en el pasado.
+            3. Si resuelves un problema nuevo o das una recomendación valiosa (ej. cómo manejar un retraso), usa 'guardar_habilidad' para recordar esta estrategia en el futuro.
+            4. Sé profesional, corporativo y proactivo."""
 
             # Convertir historial al formato de Gemini
             contents = []
