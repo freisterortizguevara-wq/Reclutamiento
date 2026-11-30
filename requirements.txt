@@ -1,0 +1,7 @@
+streamlit
+google-genai
+python-dotenv
+psycopg2-binary
+pypdf
+fastmcp
+langfuse
