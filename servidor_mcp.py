@@ -1,44 +1,45 @@
 from fastmcp import FastMCP
-from supabase import create_client, Client
+import psycopg2
 import os
 import sys
+import json
 from dotenv import load_dotenv
-from pathlib import Path
 
-# Forzar la búsqueda del .env en la misma carpeta del script
-env_path = Path(__file__).parent / '.env'
-load_dotenv(dotenv_path=env_path)
-
-url = os.getenv("SUPABASE_URL")
-key = os.getenv("SUPABASE_KEY")
-
-if not url or not key:
-    print(f"❌ ERROR: Faltan SUPABASE_URL o SUPABASE_KEY en el entorno o en {env_path}", file=sys.stderr)
-    sys.exit(1)
-
-try:
-    supabase: Client = create_client(url, key)
-except Exception as e:
-    print(f"❌ ERROR creando cliente Supabase: {e}", file=sys.stderr)
-    sys.exit(1)
+# Cargar variables (en local desde .env, en Render desde el entorno)
+load_dotenv()
 
 mcp = FastMCP("ServidorCCL")
 
 @mcp.tool()
 def consultar_estado_guia(numero_guia: str) -> str:
     """Consulta el estado de una guía de envío de CCL usando su número de guía."""
+    db_url = os.getenv("SUPABASE_DB_URL")
+    
+    if not db_url:
+        return "Error interno: No se encontró la URL de la base de datos."
+
     try:
-        response = supabase.table("guias_envio").select("*").eq("numero_guia", numero_guia).execute()
+        conn = psycopg2.connect(db_url)
+        cur = conn.cursor()
         
-        if response.data and len(response.data) > 0:
-            guia = response.data[0]
-            # Incluimos Lat y Lng para el mapa
-            return f"Guía {guia['numero_guia']}: Destinatario {guia['destinatario']} - Estado: {guia['estado']}. Ubicación: {guia['ubicacion_actual']}. Entrega: {guia['fecha_estimada']}. Lat: {guia.get('lat')} Lng: {guia.get('lng')}"
+        # Consulta directa a PostgreSQL
+        cur.execute(
+            "SELECT numero_guia, destinatario, estado, ubicacion_actual, fecha_estimada, lat, lng FROM guias_envio WHERE numero_guia = %s",
+            (numero_guia,)
+        )
+        row = cur.fetchone()
+        
+        cur.close()
+        conn.close()
+        
+        if row:
+            return f"Guía {row[0]}: Destinatario {row[1]} - Estado: {row[2]}. Ubicación: {row[3]}. Entrega: {row[4]}. Lat: {row[5]} Lng: {row[6]}"
         else:
-            return "No se encontró ninguna guía con ese número."
+            return "No se encontró ninguna guía con ese número en el sistema de CCL."
+            
     except Exception as e:
-        return f"Error: {str(e)}"
+        print(f"Error en DB: {e}", file=sys.stderr)
+        return f"Error técnico al consultar la base de datos."
 
 if __name__ == "__main__":
-    print("✅ Servidor MCP de CCL iniciando...", file=sys.stderr)
     mcp.run()

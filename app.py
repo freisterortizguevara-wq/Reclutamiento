@@ -175,6 +175,7 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
     env_vars = {
         "SUPABASE_URL": os.getenv("SUPABASE_URL"),
         "SUPABASE_KEY": os.getenv("SUPABASE_KEY"),
+        "SUPABASE_DB_URL": os.getenv("SUPABASE_DB_URL"),
         "PATH": os.getenv("PATH", "")
     }
     transport = PythonStdioTransport("servidor_mcp.py", env=env_vars)
