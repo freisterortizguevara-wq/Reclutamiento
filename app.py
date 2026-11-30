@@ -26,7 +26,7 @@ def load_css(file_name):
         with open(file_name, encoding="utf-8") as f:
             st.markdown(f'<style>{f.read()}</style>', unsafe_allow_html=True)
     except FileNotFoundError:
-        pass # Si el CSS no está, la app sigue funcionando
+        pass 
 
 load_css('styles/style.css')
 
@@ -171,8 +171,13 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
     except Exception as e:
         print(f"Error en RAG: {e}")
 
-    # 2. MCP
-    transport = PythonStdioTransport("servidor_mcp.py")
+    # 2. MCP (Inyección explícita de variables de entorno)
+    env_vars = {
+        "SUPABASE_URL": os.getenv("SUPABASE_URL"),
+        "SUPABASE_KEY": os.getenv("SUPABASE_KEY"),
+        "PATH": os.getenv("PATH", "")
+    }
+    transport = PythonStdioTransport("servidor_mcp.py", env=env_vars)
     mcp_client = Client(transport)
     
     async def procesar_agente():
