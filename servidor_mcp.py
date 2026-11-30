@@ -1,34 +1,44 @@
 from fastmcp import FastMCP
 from supabase import create_client, Client
 import os
+import sys
 from dotenv import load_dotenv
+from pathlib import Path
 
-load_dotenv()
+# Forzar la búsqueda del .env en la misma carpeta del script
+env_path = Path(__file__).parent / '.env'
+load_dotenv(dotenv_path=env_path)
 
-# Configurar Supabase (lee las variables de entorno)
 url = os.getenv("SUPABASE_URL")
 key = os.getenv("SUPABASE_KEY")
-supabase: Client = create_client(url, key)
 
-mcp = FastMCP("ServidorActivosReal")
+if not url or not key:
+    print(f"❌ ERROR: Faltan SUPABASE_URL o SUPABASE_KEY en el entorno o en {env_path}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    supabase: Client = create_client(url, key)
+except Exception as e:
+    print(f"❌ ERROR creando cliente Supabase: {e}", file=sys.stderr)
+    sys.exit(1)
+
+mcp = FastMCP("ServidorCCL")
 
 @mcp.tool()
-def consultar_estado_candidato(cedula: str) -> str:
-    """Consulta el estado de contratación de un candidato usando su número de cédula en la base de datos de Activos."""
+def consultar_estado_guia(numero_guia: str) -> str:
+    """Consulta el estado de una guía de envío de CCL usando su número de guía."""
     try:
-        # Hacemos la consulta real a Supabase (PostgreSQL)
-        response = supabase.table("candidatos").select("*").eq("cedula", cedula).execute()
+        response = supabase.table("guias_envio").select("*").eq("numero_guia", numero_guia).execute()
         
         if response.data and len(response.data) > 0:
-            candidato = response.data[0]
-            # Formateamos la respuesta como un texto natural para el agente
-            detalle = f"Detalle: {candidato.get('detalle')}. " if candidato.get('detalle') else ""
-            fecha = f"Fecha de entrevista: {candidato.get('fecha_entrevista')}" if candidato.get('fecha_entrevista') else ""
-            return f"Candidato: {candidato['nombre']} - Estado: {candidato['estado']}. {detalle}{fecha}"
+            guia = response.data[0]
+            # Incluimos Lat y Lng para el mapa
+            return f"Guía {guia['numero_guia']}: Destinatario {guia['destinatario']} - Estado: {guia['estado']}. Ubicación: {guia['ubicacion_actual']}. Entrega: {guia['fecha_estimada']}. Lat: {guia.get('lat')} Lng: {guia.get('lng')}"
         else:
-            return "No se encontró ningún candidato con esa cédula."
+            return "No se encontró ninguna guía con ese número."
     except Exception as e:
-        return f"Error consultando la base de datos: {str(e)}"
+        return f"Error: {str(e)}"
 
 if __name__ == "__main__":
+    print("✅ Servidor MCP de CCL iniciando...", file=sys.stderr)
     mcp.run()
