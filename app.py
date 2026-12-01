@@ -53,6 +53,11 @@ from langfuse import observe
 import uuid
 import nest_asyncio
 import pandas as pd
+import threading
+import time
+import altair as alt
+import pydeck as pdk
+from fastmcp.exceptions import ToolError
 
 # Aplicar nest_asyncio para evitar conflictos en la nube (Render)
 nest_asyncio.apply()
@@ -69,7 +74,10 @@ load_css('styles/style.css')
 
 # --- VARIABLES DE ENTORNO Y CLIENTES ---
 load_dotenv()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+client = genai.Client(
+    api_key=os.getenv("GEMINI_API_KEY"),
+    http_options=types.HttpOptions(timeout=30000),  # 30 s máx. por llamada
+)
 MODELOS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
 DB_URL = os.getenv("SUPABASE_DB_URL")
 MAX_RONDAS_HERRAMIENTAS = 5
@@ -156,13 +164,256 @@ def hay_documentos():
         return cur.fetchone()[0]
 
 
+# --- GRÁFICO DE OPERACIONES ---
+COLORES_ESTADO = {
+    "entregado": "#16A34A",
+    "en tránsito": "#FFCC00",
+    "en transito": "#FFCC00",
+    "retrasado": "#DC2626",
+    "en bodega": "#6B7280",
+}
+
+
+def grafico_operaciones(df):
+    df = df.copy()
+    df["color"] = df["estado"].str.strip().str.lower().map(COLORES_ESTADO).fillna("#3B82F6")
+    maximo = max(int(df["cantidad"].max()), 1)
+    base = alt.Chart(df).encode(
+        y=alt.Y("estado:N", sort="-x", title=None,
+                axis=alt.Axis(labelFontSize=13, ticks=False, domain=False)),
+        x=alt.X("cantidad:Q", title=None, axis=None,
+                scale=alt.Scale(domain=[0, maximo * 1.3])),
+    )
+    barras = base.mark_bar(cornerRadiusEnd=8, size=28).encode(
+        color=alt.Color("color:N", scale=None),
+        tooltip=[alt.Tooltip("estado:N", title="Estado"),
+                 alt.Tooltip("cantidad:Q", title="Guías")],
+    )
+    textos = base.mark_text(align="left", dx=8, fontSize=15, fontWeight="bold").encode(
+        text="cantidad:Q"
+    )
+    return (barras + textos).properties(height=46 * len(df) + 10).configure_view(strokeWidth=0)
+
+
+# --- SERVIDOR MCP PERSISTENTE (un solo proceso, reutilizado en todas las consultas) ---
+GUIA_RE = re.compile(r"\bCCL-\d{3,6}\b", re.IGNORECASE)
+
+
+class McpRunner:
+    """Mantiene UN cliente MCP abierto en un hilo con su propio event loop."""
+
+    def __init__(self, ruta, env):
+        self.ruta, self.env = ruta, env
+        self.client = None
+        self.tools = None
+        self.loop = asyncio.new_event_loop()
+        self._lock = asyncio.Lock()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    async def _asegurar(self):
+        async with self._lock:
+            if self.client is None:
+                cliente = Client(PythonStdioTransport(self.ruta, env=self.env))
+                await cliente.__aenter__()
+                self.client = cliente
+                self.tools = await cliente.list_tools()
+
+    async def _reiniciar(self):
+        async with self._lock:
+            if self.client is not None:
+                try:
+                    await self.client.__aexit__(None, None, None)
+                except Exception:
+                    pass
+                self.client = None
+
+    async def _llamar(self, nombre, args):
+        await self._asegurar()
+        r = await self.client.call_tool(nombre, args)
+        return "".join(getattr(c, "text", "") for c in r.content)
+
+    async def _llamar_varias(self, llamadas):
+        await self._asegurar()
+        res = await asyncio.gather(*[self._llamar(n, a) for n, a in llamadas], return_exceptions=True)
+        salida = []
+        for r in res:
+            if isinstance(r, ToolError):
+                salida.append(f"Error de herramienta: {r}")
+            elif isinstance(r, Exception):
+                raise r  # conexión rota: lo maneja el reintento
+            else:
+                salida.append(r)
+        return salida
+
+    def _ejecutar(self, coro, timeout=90):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+
+    def _con_reintento(self, fabrica):
+        try:
+            return self._ejecutar(fabrica())
+        except Exception as e:
+            print(f"MCP: reconectando por {type(e).__name__}: {e}")
+            self._ejecutar(self._reiniciar())  # reconecta y reintenta una vez
+            return self._ejecutar(fabrica())
+
+    def list_tools(self):
+        async def _lista():
+            await self._asegurar()
+            return self.tools
+        return self._con_reintento(_lista)
+
+    def call_many(self, llamadas):
+        return self._con_reintento(lambda: self._llamar_varias(llamadas))
+
+
+@st.cache_resource(show_spinner=False)
+def get_mcp():
+    env_vars = {
+        "SUPABASE_URL": os.getenv("SUPABASE_URL"),
+        "SUPABASE_KEY": os.getenv("SUPABASE_KEY"),
+        "SUPABASE_DB_URL": os.getenv("SUPABASE_DB_URL"),
+        "PATH": os.getenv("PATH", "")
+    }
+    return McpRunner(MCP_SERVER, env_vars)
+
+
+# --- MAPA INTERACTIVO ---
+ESTILOS_MAPA = {"Claro": "light", "Oscuro": "dark", "Calles": "road"}
+
+
+def color_estado(estado):
+    e = (estado or "").strip().lower()
+    if "retras" in e:
+        return [220, 38, 38], "🔴"
+    if "entreg" in e:
+        return [22, 163, 74], "🟢"
+    if "bodega" in e:
+        return [107, 114, 128], "⚪"
+    if "tr" in e and "nsito" in e:
+        return [255, 204, 0], "🟡"
+    return [59, 130, 246], "🔵"
+
+
+def _campo(patron, texto, defecto="—"):
+    m = re.search(patron, texto, re.S)
+    return m.group(1).strip() if m else defecto
+
+
+def actualizar_mapa(texto):
+    """Extrae los datos de una guía (con Lat/Lng) y los guarda para dibujar el marcador."""
+    if "Guía " not in texto:
+        return
+    lat = re.search(r"Lat:\s*(-?\d+(?:\.\d+)?)", texto)
+    lng = re.search(r"Lng:\s*(-?\d+(?:\.\d+)?)", texto)
+    if not (lat and lng):
+        return
+    try:
+        lat_f, lng_f = float(lat.group(1)), float(lng.group(1))
+    except ValueError:
+        return
+    if not (-90 <= lat_f <= 90 and -180 <= lng_f <= 180):
+        return
+    guia = {
+        "numero": _campo(r"Guía ([^:]+):", texto, "Guía"),
+        "destinatario": _campo(r"Destinatario (.+?) - Estado:", texto),
+        "estado": _campo(r"Estado: (.+?)\. Ubicación:", texto),
+        "ubicacion": _campo(r"Ubicación: (.+?)\. Entrega:", texto),
+        "entrega": _campo(r"Entrega: (.+?)\. Lat:", texto),
+        "lat": lat_f,
+        "lon": lng_f,
+    }
+    guias = st.session_state.setdefault("mapa_guias", [])
+    if all(g["numero"] != guia["numero"] for g in guias):
+        guias.append(guia)
+    st.session_state["mapa_abierto"] = True
+
+
+def construir_mapa(guias, estilo):
+    filas = []
+    for g in guias:
+        rgb, _ = color_estado(g["estado"])
+        filas.append({**g, "color": rgb + [235], "halo": rgb + [70]})
+    df = pd.DataFrame(filas)
+
+    # Vista: ajusta el zoom para que se vean todos los marcadores
+    if len(df) == 1:
+        vista = pdk.ViewState(latitude=float(df["lat"][0]), longitude=float(df["lon"][0]), zoom=9, pitch=0)
+    else:
+        try:
+            vista = pdk.data_utils.compute_view(df[["lon", "lat"]].values.tolist(), view_proportion=0.85)
+            vista.zoom = min(float(vista.zoom), 9)
+        except Exception:
+            vista = pdk.ViewState(latitude=float(df["lat"].mean()), longitude=float(df["lon"].mean()), zoom=5)
+
+    color_texto = [255, 255, 255] if estilo == "Oscuro" else [17, 24, 39]
+    capas = [
+        pdk.Layer(  # halo suave alrededor del marcador
+            "ScatterplotLayer", data=df, get_position="[lon, lat]",
+            get_radius=15000, get_fill_color="halo",
+            radius_min_pixels=20, radius_max_pixels=70,
+        ),
+        pdk.Layer(  # marcador principal
+            "ScatterplotLayer", data=df, get_position="[lon, lat]",
+            get_radius=6000, get_fill_color="color",
+            stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=3,
+            radius_min_pixels=10, radius_max_pixels=26, pickable=True,
+        ),
+        pdk.Layer(  # etiqueta con el número de guía
+            "TextLayer", data=df, get_position="[lon, lat]", get_text="numero",
+            get_size=16, get_color=color_texto, get_pixel_offset=[0, -34],
+            get_text_anchor="'middle'", get_alignment_baseline="'bottom'",
+        ),
+    ]
+    tooltip = {
+        "html": "<b>{numero}</b><br/>Estado: {estado}<br/>📍 {ubicacion}<br/>👤 {destinatario}<br/>📅 Entrega: {entrega}",
+        "style": {"backgroundColor": "#111827", "color": "white", "fontSize": "13px", "borderRadius": "8px"},
+    }
+    return pdk.Deck(
+        layers=capas, initial_view_state=vista, tooltip=tooltip,
+        map_provider="carto", map_style=ESTILOS_MAPA.get(estilo, "light"),
+    )
+
+
+def _cerrar_mapa():
+    st.session_state["mapa_abierto"] = False
+
+
+def _alternar_tamano_mapa():
+    st.session_state["mapa_grande"] = not st.session_state.get("mapa_grande", False)
+
+
+def mostrar_mapa():
+    guias = st.session_state.get("mapa_guias") or []
+    if not guias or not st.session_state.get("mapa_abierto"):
+        return
+    grande = st.session_state.get("mapa_grande", False)
+    with st.container(border=True):
+        c_titulo, c_tamano, c_cerrar = st.columns([5, 1.4, 1.2])
+        c_titulo.markdown("### 📍 Ubicación de la guía" if len(guias) == 1 else "### 📍 Ubicación de las guías")
+        c_tamano.button("⤡ Reducir" if grande else "⛶ Ampliar", key="mapa_btn_tamano",
+                        on_click=_alternar_tamano_mapa, width="stretch")
+        c_cerrar.button("✖ Cerrar", key="mapa_btn_cerrar", on_click=_cerrar_mapa, width="stretch")
+
+        estilo = st.radio("Estilo del mapa", list(ESTILOS_MAPA), horizontal=True, key="mapa_estilo")
+        for g in guias:
+            _, emoji = color_estado(g["estado"])
+            st.markdown(f"{emoji} **{g['numero']}** · {g['estado']} · 📍 {g['ubicacion']} · 📅 Entrega: {g['entrega']}")
+        try:
+            st.pydeck_chart(construir_mapa(guias, estilo), height=620 if grande else 400)
+        except Exception as e:
+            print(f"Mapa avanzado falló, uso mapa simple: {e}")
+            st.map(pd.DataFrame({"lat": [g["lat"] for g in guias], "lon": [g["lon"] for g in guias]}), zoom=6)
+
+
 # --- ESTADO DE LA SESIÓN ---
 if "session_id" not in st.session_state:
     st.session_state.session_id = str(uuid.uuid4())[:8].upper()
 if "mensajes" not in st.session_state:
     st.session_state.mensajes = []
-if "mapa_coords" not in st.session_state:
-    st.session_state.mapa_coords = None
+if "mapa_guias" not in st.session_state:
+    st.session_state.mapa_guias = []
+if "mapa_abierto" not in st.session_state:
+    st.session_state.mapa_abierto = False
 if "_status" not in st.session_state:
     st.session_state["_status"] = None
 
@@ -194,7 +445,8 @@ with st.sidebar:
     try:
         df = resumen_operaciones()
         if not df.empty:
-            st.bar_chart(df.set_index('estado'), color="#FFCC00")
+            st.metric("Total de guías", int(df["cantidad"].sum()))
+            st.altair_chart(grafico_operaciones(df), width="stretch")
     except Exception:
         st.warning("No se pudo cargar el gráfico.")
 
@@ -210,16 +462,17 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("**Acciones Rápidas:**")
 
-    if st.button("🧹 Nueva Consulta (Limpiar Chat)", use_container_width=True):
+    if st.button("🧹 Nueva Consulta (Limpiar Chat)", width="stretch"):
         st.session_state.mensajes = []
-        st.session_state.mapa_coords = None
+        st.session_state.mapa_guias = []
+        st.session_state.mapa_abierto = False
         st.rerun()
 
     st.markdown("---")
     st.markdown("**ID de Sesión:**")
     st.code(st.session_state.session_id, language="text")
 
-    st.link_button("📊 Ver Trazas en Langfuse", "https://cloud.langfuse.com", use_container_width=True)
+    st.link_button("📊 Ver Trazas en Langfuse", "https://cloud.langfuse.com", width="stretch")
 
     if len(st.session_state.mensajes) > 0:
         texto_exportar = "=== REPORTE DE CONVERSACIÓN - CCL LOGISTICS IA ===\n\n"
@@ -231,11 +484,17 @@ with st.sidebar:
             data=texto_exportar,
             file_name=f"reporte_ccl_{st.session_state.session_id}.txt",
             mime="text/plain",
-            use_container_width=True
+            width="stretch"
         )
 
     st.markdown("---")
     st.caption("Desarrollado para prueba técnica - CCL S.A.")
+
+# --- PRECALENTAR EL SERVIDOR MCP (mientras se ve la pantalla de carga) ---
+try:
+    get_mcp().list_tools()
+except Exception as e:
+    print(f"No se pudo precalentar MCP: {e}")
 
 # --- QUITAR LA PANTALLA DE CARGA: ya todo está listo ---
 cargando.empty()
@@ -321,6 +580,21 @@ with st.expander("📂 Cargar Documento de Políticas o FAQs (Opcional)", expand
 
 st.divider()
 
+# --- CONSULTAS RÁPIDAS (solo con el chat vacío) ---
+def _preguntar(texto):
+    st.session_state["prompt_pendiente"] = texto
+
+
+if not st.session_state.mensajes:
+    st.markdown("**⚡ Prueba una consulta rápida:**")
+    ejemplos = [
+        ("📦 Guía retrasada CCL-5050", "¿Cuál es el estado de la guía CCL-5050?"),
+        ("🚚 Guía en tránsito CCL-1020", "¿Cuál es el estado de la guía CCL-1020?"),
+        ("🔮 Riesgo de retraso CCL-2020", "¿Cuál es la probabilidad de que la guía CCL-2020 se retrase?"),
+    ]
+    for col, (etiqueta, texto_q) in zip(st.columns(3), ejemplos):
+        col.button(etiqueta, key=f"rapida_{texto_q}", on_click=_preguntar, args=(texto_q,), width="stretch")
+
 # --- HISTORIAL DE CHAT ---
 for mensaje in st.session_state.mensajes:
     with st.chat_message(mensaje["role"]):
@@ -328,12 +602,25 @@ for mensaje in st.session_state.mensajes:
 
 
 # --- LLAMADA A GEMINI CON FALLBACK ---
+@st.cache_resource
+def modelos_en_pausa():
+    """Modelos que fallaron hace poco por saturación (se comparte entre sesiones)."""
+    return {}
+
+
 def generar(contents, config):
-    for modelo in MODELOS:
+    pausa = modelos_en_pausa()
+    ahora = time.time()
+    # Primero los modelos sanos; los que fallaron hace poco quedan al final
+    disponibles = [m for m in MODELOS if pausa.get(m, 0) <= ahora]
+    orden = disponibles + [m for m in MODELOS if m not in disponibles]
+    for modelo in orden:
         try:
             return client.models.generate_content(model=modelo, contents=contents, config=config)
         except Exception as e:
             print(f"Modelo {modelo} falló: {e}")
+            if any(c in str(e) for c in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "timed out", "Timeout")):
+                pausa[modelo] = ahora + 120  # no insistir con él durante 2 minutos
     return None
 
 
@@ -361,94 +648,94 @@ def consultar_agente_con_memoria(historial_mensajes, temp):
     except Exception as e:
         print(f"Error en RAG: {e}")
 
-    # 2. MCP (Inyección explícita de variables de entorno)
-    env_vars = {
-        "SUPABASE_URL": os.getenv("SUPABASE_URL"),
-        "SUPABASE_KEY": os.getenv("SUPABASE_KEY"),
-        "SUPABASE_DB_URL": os.getenv("SUPABASE_DB_URL"),
-        "PATH": os.getenv("PATH", "")
-    }
-    transport = PythonStdioTransport(MCP_SERVER, env=env_vars)
-    mcp_client = Client(transport)
+    # 2. MCP (proceso persistente: ya no se lanza uno nuevo en cada pregunta)
+    _estado("🔌 Conectando con las herramientas de CCL…")
+    mcp_runner = get_mcp()
+    gemini_tools = []
+    for t in mcp_runner.list_tools():
+        schema_limpio = dict(getattr(t, "input_schema", None) or t.inputSchema)
+        schema_limpio.pop("additionalProperties", None)
+        gemini_tools.append(types.FunctionDeclaration(
+            name=t.name, description=t.description, parameters=schema_limpio
+        ))
 
-    async def procesar_agente():
-        _estado("🔌 Conectando con las herramientas de CCL…")
-        async with mcp_client:
-            mcp_tools = await mcp_client.list_tools()
-            gemini_tools = []
-            for t in mcp_tools:
-                schema_limpio = dict(t.inputSchema)
-                schema_limpio.pop("additionalProperties", None)
-                gemini_tools.append(types.FunctionDeclaration(
-                    name=t.name, description=t.description, parameters=schema_limpio
-                ))
+    # 3. Atajo rápido: si la pregunta trae un número de guía, se consulta la guía
+    #    y la memoria EN PARALELO, sin esperar a que Gemini lo pida (ahorra 1-3 llamadas a Gemini).
+    guias = list(dict.fromkeys(g.upper() for g in GUIA_RE.findall(ultima_pregunta)))[:3]
+    precargado = ""
+    if guias:
+        _estado(f"🔎 Consultando guía {', '.join(guias)}…")
+        llamadas = [("consultar_habilidades", {})] + [
+            ("consultar_estado_guia", {"numero_guia": g}) for g in guias
+        ]
+        resultados_pre = mcp_runner.call_many(llamadas)
+        bloques = []
+        for (nombre, _), res in zip(llamadas, resultados_pre):
+            actualizar_mapa(res)
+            bloques.append(f"[{nombre}] {res}")
+        precargado = "\n".join(bloques)
 
-            system_prompt = f"""Eres un asistente virtual avanzado de CCL (Logística y Transporte).
+    system_prompt = f"""Eres un asistente virtual avanzado de CCL (Logística y Transporte).
 Tienes acceso a una base de datos de guías y a un sistema de memoria a largo plazo inspirado en Hermes Agent.
 
 Contexto RAG de políticas: {contexto_rag if contexto_rag else "N/A"}
 
+DATOS YA CONSULTADOS (no repitas estas llamadas, úsalos directamente):
+{precargado if precargado else "N/A"}
+
 INSTRUCCIONES:
-1. Si el usuario pregunta por una guía, usa 'consultar_estado_guia'.
-2. ANTES de responder algo complejo, usa 'consultar_habilidades' para ver si ya has resuelto algo similar en el pasado.
+1. Si el usuario pregunta por una guía y no está en los datos ya consultados, usa 'consultar_estado_guia'.
+2. ANTES de responder algo complejo, revisa la memoria (ya consultada arriba o usa 'consultar_habilidades') para ver si ya has resuelto algo similar en el pasado.
 3. Si resuelves un problema nuevo o das una recomendación valiosa (ej. cómo manejar un retraso), usa 'guardar_habilidad' para recordar esta estrategia en el futuro.
 4. Sé profesional, corporativo y proactivo."""
 
-            # Convertir historial al formato de Gemini
-            contents = []
-            for msg in historial_mensajes:
-                role = "user" if msg["role"] == "user" else "model"
-                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+    # Convertir historial al formato de Gemini
+    recientes = historial_mensajes[-10:]
+    while recientes and recientes[0]["role"] != "user":
+        recientes = recientes[1:]
+    contents = []
+    for msg in recientes:
+        role = "user" if msg["role"] == "user" else "model"
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
 
-            config = types.GenerateContentConfig(
-                tools=[types.Tool(function_declarations=gemini_tools)],
-                system_instruction=system_prompt,
-                temperature=temp
+    config = types.GenerateContentConfig(
+        tools=[types.Tool(function_declarations=gemini_tools)],
+        system_instruction=system_prompt,
+        temperature=temp
+    )
+
+    # Bucle: el modelo puede encadenar varias herramientas
+    for _ in range(MAX_RONDAS_HERRAMIENTAS):
+        _estado("🧠 Analizando tu consulta…")
+        response = generar(contents, config)
+        if response is None:
+            return "Servidores de Google saturados. Intenta de nuevo."
+
+        if not response.function_calls:
+            return response.text
+
+        contents.append(response.candidates[0].content)
+        llamadas = [(fc.name, fc.args or {}) for fc in response.function_calls]
+        _estado(f"🔎 Ejecutando: {', '.join(n for n, _ in llamadas)}…")
+        resultados = mcp_runner.call_many(llamadas)
+
+        partes_respuesta = []
+        for (nombre, _), resultado_str in zip(llamadas, resultados):
+            actualizar_mapa(resultado_str)
+            partes_respuesta.append(
+                types.Part.from_function_response(name=nombre, response={'result': resultado_str})
             )
+        contents.append(types.Content(role="user", parts=partes_respuesta))
 
-            # Bucle: el modelo puede encadenar varias herramientas
-            # (p. ej. consultar_habilidades -> consultar_estado_guia -> predecir_retraso)
-            for _ in range(MAX_RONDAS_HERRAMIENTAS):
-                _estado("🧠 Analizando tu consulta…")
-                response = generar(contents, config)
-                if response is None:
-                    return "Servidores de Google saturados. Intenta de nuevo."
-
-                if not response.function_calls:
-                    return response.text
-
-                contents.append(response.candidates[0].content)
-                partes_respuesta = []
-                for fc in response.function_calls:
-                    _estado(f"🔎 Ejecutando: {fc.name}…")
-                    resultado_mcp = await mcp_client.call_tool(fc.name, fc.args or {})
-                    resultado_str = "".join(getattr(c, "text", "") for c in resultado_mcp.content)
-
-                    match_lat = re.search(r"Lat: ([\-0-9.]+?)(?:\s|$|\])", resultado_str)
-                    match_lng = re.search(r"Lng: ([\-0-9.]+?)(?:\s|$|\])", resultado_str)
-                    if match_lat and match_lng:
-                        try:
-                            lat = float(match_lat.group(1).rstrip('.'))
-                            lng = float(match_lng.group(1).rstrip('.'))
-                            st.session_state.mapa_coords = {"lat": [lat], "lon": [lng]}
-                        except ValueError:
-                            pass
-
-                    partes_respuesta.append(
-                        types.Part.from_function_response(name=fc.name, response={'result': resultado_str})
-                    )
-                contents.append(types.Content(role="user", parts=partes_respuesta))
-
-            # Se agotaron las rondas: se pide la respuesta final sin más herramientas
-            _estado("✍️ Redactando respuesta…")
-            final = generar(contents, types.GenerateContentConfig(system_instruction=system_prompt, temperature=temp))
-            return final.text if final else "Error al redactar respuesta."
-
-    return asyncio.run(procesar_agente())
+    # Se agotaron las rondas: se pide la respuesta final sin más herramientas
+    _estado("✍️ Redactando respuesta…")
+    final = generar(contents, types.GenerateContentConfig(system_instruction=system_prompt, temperature=temp))
+    return final.text if final else "Error al redactar respuesta."
 
 
 # --- CHAT INPUT CON GUARDRAIL ---
-if prompt := st.chat_input("Pregunta por una guía (ej. CCL-1020) o consulta políticas..."):
+if prompt := (st.chat_input("Pregunta por una guía (ej. CCL-1020) o consulta políticas...")
+               or st.session_state.pop("prompt_pendiente", None)):
     if not validar_seguridad(prompt):
         st.error("🚫 Por políticas de seguridad de CCL, no puedo procesar esta solicitud.")
     else:
@@ -461,7 +748,8 @@ if prompt := st.chat_input("Pregunta por una guía (ej. CCL-1020) o consulta pol
             with st.status("⏳ Consultando sistema CCL… puede tardar unos segundos", expanded=False) as status:
                 st.session_state["_status"] = status
                 try:
-                    st.session_state.mapa_coords = None
+                    st.session_state.mapa_guias = []
+                    st.session_state.mapa_abierto = False
                     respuesta_final = consultar_agente_con_memoria(st.session_state.mensajes, temperatura)
                     status.update(label="✅ Listo", state="complete")
                 except Exception as e:
@@ -476,6 +764,5 @@ if prompt := st.chat_input("Pregunta por una guía (ej. CCL-1020) o consulta pol
                 st.markdown(respuesta_final)
                 st.session_state.mensajes.append({"role": "assistant", "content": respuesta_final})
 
-                if st.session_state.get("mapa_coords"):
-                    st.markdown("### 📍 Ubicación de la guía")
-                    st.map(st.session_state.mapa_coords, zoom=6, use_container_width=True)
+# --- MAPA (persiste hasta que el usuario lo cierre) ---
+mostrar_mapa()
