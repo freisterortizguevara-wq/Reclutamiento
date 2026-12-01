@@ -5,6 +5,7 @@ psycopg2-binary
 pypdf
 fastmcp
 langfuse
-supabase
 nest_asyncio
 pandas
+joblib
+scikit-learn
